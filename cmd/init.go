@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/fanhuadesenlinnn/RepoForge/internal/home"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/initialize"
@@ -11,9 +12,17 @@ import (
 func newInitCommand() *cobra.Command {
 	var force bool
 	command := &cobra.Command{
-		Use:   "init",
-		Short: "初始化 RepoForge 目录",
-		Args:  noArgs,
+		Use:     "init",
+		GroupID: groupOnline,
+		Short:   "初始化目录并生成示例配置",
+		Long: `在当前目录或 RepoForge 安装目录下创建运行目录，并生成 2 个极简示例配置：
+  - config/packages.yaml   要打包的软件列表
+  - config/config.yaml     服务端口与可选制作参数
+
+重复执行不会覆盖已有配置；如需重置默认配置请加 --force（不会删除已有软件包）。`,
+		Example: `  repoforge init
+  repoforge init --force`,
+		Args: noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			homeDir, err := home.Detect(true)
 			if err != nil {
@@ -22,20 +31,23 @@ func newInitCommand() *cobra.Command {
 			if err := initialize.Run(homeDir, force); err != nil {
 				return err
 			}
+			fmt.Fprintf(command.OutOrStdout(), `RepoForge 初始化完成！
 
-			fmt.Fprintf(command.OutOrStdout(), `RepoForge 初始化完成。
+工作目录: %s
+配置文件:
+  - %s   （填写要打包的软件名）
+  - %s   （端口等可选项，默认即可）
 
-Home：%s
-
-下一步：
-1. 编辑 %s/config/repo.yaml，配置你的仓库（含注释示例，改改即可用）
-2. 执行 repoforge sync   全量镜像上游仓库
-   或   repoforge make   按需制作离线源（input 点名）
-3. 需要时：repoforge client / use / server 分发
-`, homeDir, homeDir)
+下一步:
+  1. 直接制作指定软件:   repoforge make vim curl
+  2. 或编辑软件包列表后: repoforge make
+  3. 或制作系统升级源:   repoforge make-upgrade
+`, homeDir,
+				filepath.Join(homeDir, "config", "packages.yaml"),
+				filepath.Join(homeDir, "config", "config.yaml"))
 			return nil
 		},
 	}
-	command.Flags().BoolVar(&force, "force", false, "覆盖默认配置和模板文件，不删除已有软件包")
+	command.Flags().BoolVar(&force, "force", false, "覆盖默认配置文件（不会删除已有软件包）")
 	return command
 }

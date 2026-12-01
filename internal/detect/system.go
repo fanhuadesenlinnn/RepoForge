@@ -36,12 +36,20 @@ func Current(ctx context.Context, runner executor.Runner) (System, error) {
 	if err != nil {
 		return System{}, err
 	}
+	backend := systemOS.Backend("/")
+	if backend == "unknown" {
+		if _, err := FindAny(runner, "dnf", "yum"); err == nil {
+			backend = "rpm"
+		} else if _, err := FindAny(runner, "apt-get"); err == nil {
+			backend = "deb"
+		}
+	}
 	return System{
 		OS:      systemOS,
 		RawArch: raw,
 		RPMArch: rpm,
 		DEBArch: deb,
-		Backend: systemOS.Backend("/"),
+		Backend: backend,
 	}, nil
 }
 

@@ -1,37 +1,32 @@
-// Package templates embeds the files `repoforge init` generates and the
-// systemd service unit used by `repoforge server enable`.
+// Package templates embeds default configuration and repository templates.
 package templates
 
 import "embed"
 
-//go:embed *.yaml *.tpl
-var files embed.FS
+//go:embed config.yaml packages.yaml repoforge-server.service.tpl rpm-local.repo.tpl rpm-client.repo.tpl deb-local.list.tpl deb-client.list.tpl
+var fs embed.FS
 
-// Asset maps an embedded source file to its initialized destination.
+// Asset describes an embedded file written during `repoforge init`.
 type Asset struct {
 	Source      string
 	Destination string
 	Mode        uint32
 }
 
-// Assets returns the files managed by repoforge init. Only the single-file
-// configuration is materialized: the systemd unit is read directly from the
-// embedded FS (see ReadSystemdService), and client/local repo snippets are
-// generated inline by the use/client commands.
+// Assets returns the minimal set of user-facing config files initialized on disk.
 func Assets() []Asset {
 	return []Asset{
-		{Source: "repo.yaml", Destination: "config/repo.yaml", Mode: 0o644},
+		{Source: "config.yaml", Destination: "config/config.yaml", Mode: 0o644},
+		{Source: "packages.yaml", Destination: "config/packages.yaml", Mode: 0o644},
 	}
 }
 
-// Read returns one embedded file.
+// Read returns an embedded file's contents.
 func Read(name string) ([]byte, error) {
-	return files.ReadFile(name)
+	return fs.ReadFile(name)
 }
 
-// ReadSystemdService returns the embedded repoforge-server.service unit
-// template, rendered later by the server command with the actual home,
-// executable and repo dir values.
+// ReadSystemdService returns the embedded systemd service template.
 func ReadSystemdService() ([]byte, error) {
-	return files.ReadFile("repoforge-server.service.tpl")
+	return fs.ReadFile("repoforge-server.service.tpl")
 }

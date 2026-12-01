@@ -1,0 +1,8 @@
+# 在下方填写要打包到离线源的软件名，然后运行: repoforge make
+# 也可以直接在命令行指定软件名，例如: repoforge make vim curl
+
+packages:
+  - vim
+  - curl
+  - wget
+  - net-tools

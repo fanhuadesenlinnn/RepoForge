@@ -11,26 +11,7 @@ permissions:
 
 jobs:
   test:
-    # 3 个 OS × amd64/arm64 全组合真实运行时测试。
-    # 注：ubuntu-24.04-arm / windows-11-arm 为 GitHub 公共预览 runner，
-    # 若仓库未启用需在 Settings → Actions → Runners 中开启。
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            arch: amd64
-          - os: ubuntu-24.04-arm
-            arch: arm64
-          - os: windows-latest
-            arch: amd64
-          - os: windows-11-arm
-            arch: arm64
-          - os: macos-13
-            arch: amd64
-          - os: macos-14
-            arch: arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,7 +23,6 @@ jobs:
           cache: false
 
       - name: Check formatting
-        shell: bash
         run: test -z "$(gofmt -l $(git ls-files '*.go'))"
 
       - name: Test with race detector
@@ -55,19 +35,15 @@ jobs:
         run: go build ./...
 
       - name: Smoke test
-        shell: bash
         run: |
-          echo "Running on $RUNNER_OS (${{ matrix.arch }})"
-          bin_name="repoforge"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            bin_name="repoforge.exe"
-          fi
           home_dir="$(mktemp -d)"
           mkdir -p "$home_dir/bin"
-          go build -o "$home_dir/bin/$bin_name" .
-          "$home_dir/bin/$bin_name" init
-          "$home_dir/bin/$bin_name" check
-          "$home_dir/bin/$bin_name" --version
+          go build -o "$home_dir/bin/repoforge" .
+          "$home_dir/bin/repoforge" --help
+          "$home_dir/bin/repoforge" init
+          "$home_dir/bin/repoforge" check
+          "$home_dir/bin/repoforge" list
+          "$home_dir/bin/repoforge" --version
 
   package:
     runs-on: ubuntu-latest
@@ -77,14 +53,6 @@ jobs:
           - os: linux
             arch: amd64
           - os: linux
-            arch: arm64
-          - os: darwin
-            arch: amd64
-          - os: darwin
-            arch: arm64
-          - os: windows
-            arch: amd64
-          - os: windows
             arch: arm64
     steps:
       - name: Checkout

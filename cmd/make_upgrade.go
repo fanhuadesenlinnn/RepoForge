@@ -3,78 +3,75 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/fanhuadesenlinnn/RepoForge/internal/engine"
-	"github.com/fanhuadesenlinnn/RepoForge/internal/repo"
+	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
+	"github.com/fanhuadesenlinnn/RepoForge/internal/executor"
+	"github.com/fanhuadesenlinnn/RepoForge/internal/home"
 	"github.com/spf13/cobra"
 )
 
 func newMakeUpgradeCommand() *cobra.Command {
 	var repoName string
-	command := &cobra.Command{
-		Use:   "make-upgrade",
-		Short: "对照本机已安装包，从上游下载可升级版本及依赖",
-		Long: `读取本机已安装软件包，对照 repo.yaml 里的上游仓库，下载比本机更新的版本及其依赖。
 
-需要在与目标环境相同发行版的 Linux 上运行（用 rpm / dpkg-query 读已装列表）。
-制作结果写入该仓库的 repo_dir，并生成可离线使用的 yum/apt 索引。`,
+	command := &cobra.Command{
+		Use:     "make-upgrade",
+		GroupID: groupOnline,
+		Short:   "下载当前系统可升级包，生成系统升级离线源",
+		Long: `根据当前系统已安装的软件包状态，调用 dnf/yum 或 apt-get 的 upgrade --downloadonly
+下载全部可升级的软件包，并生成离线软件源索引。
+
+提示：请使用与离线目标机相同发行版、版本、架构且已装包尽量一致的在线机器制作。`,
+		Example: `  repoforge make-upgrade
+  repoforge make-upgrade --name kylin-upgrade-2026`,
 		Args: noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			_, cfg, err := loadRepo()
+			homeDir, err := home.Detect(true)
 			if err != nil {
 				return err
 			}
-			repos := selectRepos(cfg, repoName, func(*repo.Repository) bool { return true })
-			if repoName != "" && len(repos) == 0 {
-				return fmt.Errorf("未找到 repository %q", repoName)
+			cfg, err := config.Load(homeDir)
+			if err != nil {
+				return err
 			}
-			if len(repos) == 0 {
-				return fmt.Errorf("repo.yaml 中没有仓库")
+			runner := executor.New(false)
+			profile, err := resolveActiveProfile(command.Context(), runner, cfg, repoName, false)
+			if err != nil {
+				return err
 			}
-			ctx := withProgress(command)
-			var anyErr bool
-			var anyWork bool
-			for _, r := range repos {
-				installed, err := engine.QueryInstalled(ctx, r.Backend)
-				if err != nil {
-					fmt.Fprintf(command.OutOrStderr(), "[ERROR] %s: %v\n", r.Name, err)
-					anyErr = true
-					continue
-				}
-				variants, err := repo.Expand(cfg, r)
-				if err != nil {
-					return err
-				}
-				for _, ev := range variants {
-					fmt.Fprintf(command.OutOrStdout(), "制作升级源: %s\n  本机已装: %d\n  上游: %s\n  输出: %s\n",
-						r.Name, len(installed), ev.URL, ev.ContentRoot(cfg))
-					result, err := engine.MakeUpgrade(ctx, cfg, &ev, installed)
-					if err != nil {
-						fmt.Fprintf(command.OutOrStderr(), "[ERROR] %s: %v\n", r.Name, err)
-						anyErr = true
-						continue
-					}
-					anyWork = true
-					fmt.Fprintf(command.OutOrStdout(), "完成: 已选 %d 包，下载 %d，repodata: %s\n",
-						result.Selected, result.Downloaded, result.Repodata)
-					for _, n := range result.Notices {
-						fmt.Fprintf(command.OutOrStdout(), "  [INFO] %s\n", n)
-					}
-					for _, p := range result.Problems {
-						fmt.Fprintf(command.OutOrStderr(), "  [WARN] %s\n", p)
-						anyErr = true
-					}
-				}
+			b, err := backendFor(profile.Backend, runner)
+			if err != nil {
+				return err
 			}
-			if anyErr {
-				return fmt.Errorf("制作升级源过程中存在未解决的问题")
+
+			fmt.Fprintf(command.OutOrStdout(), "开始制作系统升级离线源 [%s] (%s)\n  输出目录: %s\n\n",
+				profile.Profile, profile.Backend, profile.Repository.PackageDir)
+
+			if err := b.MakeUpgrade(command.Context(), cfg, profile); err != nil {
+				return err
 			}
-			if !anyWork {
-				return fmt.Errorf("没有可处理的仓库")
+
+			pkgs, _ := b.ListPackages(command.Context(), profile)
+			var totalSize int64
+			for _, p := range pkgs {
+				totalSize += p.Size
 			}
-			fmt.Fprintln(command.OutOrStdout(), "升级源制作完成。")
+
+			upgradeCmd := "sudo dnf upgrade --disablerepo=\"*\" --enablerepo=\"repoforge-local\""
+			if profile.Backend == "deb" {
+				upgradeCmd = "sudo apt-get upgrade"
+			}
+			fmt.Fprintf(command.OutOrStdout(), `
+系统升级离线源制作完成！
+  仓库名称: %s
+  包含包数: %d 个（总计 %s）
+  输出位置: %s
+
+下一步（复制到离线机器后执行）:
+  sudo repoforge use
+  %s
+`, profile.Profile, len(pkgs), formatBytes(totalSize), profile.Repository.PackageDir, upgradeCmd)
 			return nil
 		},
 	}
-	command.Flags().StringVar(&repoName, "repo", "", "要制作升级源的 repository 名称")
+	command.Flags().StringVar(&repoName, "name", "", "自定义升级源名称（默认自动按当前系统与架构命名）")
 	return command
 }

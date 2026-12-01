@@ -24,16 +24,12 @@ jobs:
           cache: false
 
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
 
       - name: Build release archives
         run: |
           scripts/package-release.sh "${GITHUB_REF_NAME}" linux amd64
           scripts/package-release.sh "${GITHUB_REF_NAME}" linux arm64
-          scripts/package-release.sh "${GITHUB_REF_NAME}" darwin amd64
-          scripts/package-release.sh "${GITHUB_REF_NAME}" darwin arm64
-          scripts/package-release.sh "${GITHUB_REF_NAME}" windows amd64
-          scripts/package-release.sh "${GITHUB_REF_NAME}" windows arm64
 
       - name: Create GitHub release
         env:

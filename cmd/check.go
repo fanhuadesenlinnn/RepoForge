@@ -2,115 +2,75 @@ package cmd
 
 import (
 	"fmt"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
 
+	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/detect"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/executor"
-	"github.com/fanhuadesenlinnn/RepoForge/internal/repo"
+	"github.com/fanhuadesenlinnn/RepoForge/internal/home"
+	"github.com/fanhuadesenlinnn/RepoForge/internal/server"
 	"github.com/spf13/cobra"
 )
 
 func newCheckCommand() *cobra.Command {
-	var repoName string
-	command := &cobra.Command{
-		Use:   "check",
-		Short: "检查环境和 repo.yaml 仓库状态",
-		Args:  noArgs,
+	return &cobra.Command{
+		Use:     "check",
+		GroupID: groupInspect,
+		Short:   "检查系统环境、依赖工具与离线源状态",
+		Example: `  repoforge check`,
+		Args:    noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			homeDir, cfg, err := loadRepo()
+			homeDir, err := home.Detect(false)
 			if err != nil {
 				return err
 			}
-			output := command.OutOrStdout()
-			fmt.Fprintf(output, "[OK] RepoForge Home: %s\n", homeDir)
-
-			for _, path := range []string{cfg.Paths.RepoDir, cfg.Paths.CacheDir, cfg.Paths.ClientDir} {
-				if path == "" {
-					continue
-				}
-				if _, err := os.Stat(path); err != nil {
-					fmt.Fprintf(output, "[WARN] 路径不存在: %s\n", path)
-					continue
-				}
-				fmt.Fprintf(output, "[OK] 路径存在: %s\n", path)
+			cfg, err := config.Load(homeDir)
+			if err != nil {
+				return err
 			}
-			fmt.Fprintf(output, "[OK] repo.yaml 有效: schema_version=%d, repositories=%d\n",
-				cfg.SchemaVersion, len(cfg.Repositories))
+			runner := executor.New(false)
+			out := command.OutOrStdout()
 
-			if system, err := detect.Current(command.Context(), executor.New(false)); err == nil {
-				fmt.Fprintf(output, "[OK] 当前系统: %s %s %s (backend=%s)\n",
-					system.PrettyName, system.VersionID, system.RawArch, system.Backend)
+			fmt.Fprintf(out, "工作目录: %s\n", homeDir)
+
+			sys, sysErr := detect.Current(command.Context(), runner)
+			if sysErr != nil {
+				fmt.Fprintf(out, "当前系统: 探测失败 (%v)\n", sysErr)
 			} else {
-				fmt.Fprintf(output, "[INFO] 非 Linux 或无法探测本机发行版: %v\n", err)
+				fmt.Fprintf(out, "当前系统: %s (%s, %s, backend=%s)\n",
+					sys.PrettyName, sys.ID, sys.RawArch, sys.Backend)
+				profile, err := config.BuildProfile(cfg, sys, "")
+				if err != nil {
+					fmt.Fprintf(out, "工具检查: [WARN] %v\n", err)
+				} else if b, err := backendFor(profile.Backend, runner); err == nil {
+					if err := b.Check(command.Context(), profile); err != nil {
+						fmt.Fprintf(out, "工具检查: [缺少依赖] %v\n", err)
+					} else {
+						fmt.Fprintln(out, "工具检查: [OK] 包管理器与索引工具齐全")
+					}
+				}
 			}
 
-			repos := selectRepos(cfg, repoName, func(*repo.Repository) bool { return true })
-			if repoName != "" && len(repos) == 0 {
-				return fmt.Errorf("未找到 repository %q", repoName)
+			repos, err := config.DiscoverRepos(cfg)
+			if err != nil {
+				return err
 			}
-			var warned bool
+			fmt.Fprintf(out, "已有离线源: %d 个\n", len(repos))
 			for _, r := range repos {
-				variants, err := repo.Expand(cfg, r)
+				b, err := backendFor(r.Backend, runner)
 				if err != nil {
-					return err
+					continue
 				}
-				for _, ev := range variants {
-					root := ev.ContentRoot(cfg)
-					fmt.Fprintf(output, "\n仓库 %s (%s)\n  上游: %s\n  目录: %s\n", r.Name, r.Backend, ev.URL, root)
-					index := filepath.Join(root, "Packages")
-					if r.Backend == "rpm" {
-						index = filepath.Join(root, "repodata", "repomd.xml")
-					}
-					if _, err := os.Stat(index); err == nil {
-						fmt.Fprintf(output, "  [OK] 本地索引: %s\n", index)
-					} else {
-						fmt.Fprintf(output, "  [WARN] 本地索引不存在，请先 sync / make\n")
-						warned = true
-					}
-					if ev.URL != "" && !strings.Contains(ev.URL, "example.invalid") {
-						if err := probeUpstream(ev.URL, r.Backend); err != nil {
-							fmt.Fprintf(output, "  [WARN] 上游不可达: %v\n", err)
-							warned = true
-						} else {
-							fmt.Fprintf(output, "  [OK] 上游可访问\n")
-						}
-					}
+				profile := config.BuildProfileForBackend(cfg, r.Name, r.Backend, "", "", "")
+				state := "OK"
+				if err := b.VerifyRepo(profile); err != nil {
+					state = "索引缺失"
 				}
+				fmt.Fprintf(out, "  - %-24s (%s)  [%s]  %s\n", r.Name, r.Backend, state, r.PackageDir)
 			}
-			if warned {
-				fmt.Fprintln(output, "\n检查完成，存在警告。")
-				return nil
-			}
-			fmt.Fprintln(output, "\n检查通过。")
+
+			fmt.Fprintf(out, "HTTP 服务: %s（监听 %s）\n",
+				server.NewManager(runner).Status(command.Context(), cfg), cfg.Server.Listen)
 			return nil
 		},
 	}
-	command.Flags().StringVar(&repoName, "repo", "", "只检查指定 repository")
-	return command
-}
-
-func probeUpstream(base, backend string) error {
-	url := strings.TrimRight(base, "/")
-	if backend == "rpm" {
-		url += "/repodata/repomd.xml"
-	} else {
-		url += "/dists"
-	}
-	req, err := http.NewRequest(http.MethodHead, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusMethodNotAllowed {
-		return fmt.Errorf("HTTP %d  %s", resp.StatusCode, url)
-	}
-	return nil
 }

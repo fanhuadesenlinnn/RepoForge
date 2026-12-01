@@ -1,0 +1,12 @@
+# RepoForge 配置文件（一般保持默认即可开箱即用）
+
+# 局域网 HTTP 分发服务配置（离线机执行 repoforge server 时生效）
+server:
+  listen: 0.0.0.0:8080
+  public_url: auto          # auto = 自动探测本机局域网 IP；也可手写如 http://192.168.1.10:8080
+
+# 制作离线源选项（在线机执行 repoforge make 时生效）
+make:
+  include_weak_deps: false  # 是否同时下载弱依赖/推荐依赖（RPM Recommends / DEB Recommends）
+  package_dirs: []          # 可选：本地已有 rpm/deb 目录，制作时一并拷入并自动补齐缺失依赖
+  recursive: false          # 是否递归扫描 package_dirs 子目录

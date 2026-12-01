@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/executor"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/fileutil"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/render"
-	"github.com/fanhuadesenlinnn/RepoForge/internal/repo"
 	"github.com/fanhuadesenlinnn/RepoForge/templates"
 )
 
@@ -32,7 +32,7 @@ func NewManager(runner executor.Runner) *Manager {
 }
 
 // Enable installs, enables, and restarts the systemd service.
-func (m *Manager) Enable(ctx context.Context, cfg *repo.Config, executable string) error {
+func (m *Manager) Enable(ctx context.Context, cfg *config.Config, executable string) error {
 	content, err := renderSystemd(cfg, executable)
 	if err != nil {
 		return err
@@ -59,7 +59,7 @@ func (m *Manager) Enable(ctx context.Context, cfg *repo.Config, executable strin
 // renderSystemd renders the embedded systemd unit with the current config.
 // The unit is compiled into the binary, so server enable works without a
 // prior `repoforge init` and without any config/templates directory.
-func renderSystemd(cfg *repo.Config, executable string) ([]byte, error) {
+func renderSystemd(cfg *config.Config, executable string) ([]byte, error) {
 	raw, err := templates.ReadSystemdService()
 	if err != nil {
 		return nil, fmt.Errorf("读取内置 systemd 模板失败: %w", err)
@@ -73,7 +73,7 @@ func renderSystemd(cfg *repo.Config, executable string) ([]byte, error) {
 }
 
 // Stop stops the managed service when it exists.
-func (m *Manager) Stop(ctx context.Context, cfg *repo.Config) error {
+func (m *Manager) Stop(ctx context.Context, cfg *config.Config) error {
 	if _, err := os.Stat(cfg.Server.Systemd.ServiceFile); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
@@ -88,7 +88,7 @@ func (m *Manager) Stop(ctx context.Context, cfg *repo.Config) error {
 }
 
 // Disable stops, disables, and removes the managed service.
-func (m *Manager) Disable(ctx context.Context, cfg *repo.Config) error {
+func (m *Manager) Disable(ctx context.Context, cfg *config.Config) error {
 	if _, err := os.Stat(cfg.Server.Systemd.ServiceFile); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
@@ -110,7 +110,7 @@ func (m *Manager) Disable(ctx context.Context, cfg *repo.Config) error {
 }
 
 // Status returns a short systemd status without treating inactivity as an error.
-func (m *Manager) Status(ctx context.Context, cfg *repo.Config) string {
+func (m *Manager) Status(ctx context.Context, cfg *config.Config) string {
 	if _, err := os.Stat(cfg.Server.Systemd.ServiceFile); os.IsNotExist(err) {
 		return "未安装"
 	}

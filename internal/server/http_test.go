@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/executor"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/initialize"
-	"github.com/fanhuadesenlinnn/RepoForge/internal/repo"
 )
 
 func TestHandlerIsReadOnlyAndHidesDirectories(t *testing.T) {
@@ -44,14 +44,14 @@ func TestHandlerIsReadOnlyAndHidesDirectories(t *testing.T) {
 }
 
 func TestResolveConfiguredPublicURL(t *testing.T) {
-	got, candidates, err := ResolvePublicURL(repo.Server{PublicURL: "http://192.0.2.10:8080/"})
+	got, candidates, err := ResolvePublicURL(config.ServerConfig{PublicURL: "http://192.0.2.10:8080/"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != "http://192.0.2.10:8080" || candidates != nil {
 		t.Fatalf("ResolvePublicURL() = %q, %v", got, candidates)
 	}
-	if _, _, err := ResolvePublicURL(repo.Server{PublicURL: "not-a-url"}); err == nil {
+	if _, _, err := ResolvePublicURL(config.ServerConfig{PublicURL: "not-a-url"}); err == nil {
 		t.Fatal("ResolvePublicURL accepted invalid URL")
 	}
 }
@@ -74,7 +74,7 @@ func TestManagerEnableAndDisable(t *testing.T) {
 	if err := initialize.Run(home, false); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := repo.Load(home)
+	cfg, err := config.Load(home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,33 +98,11 @@ func TestManagerEnableAndDisable(t *testing.T) {
 	}
 }
 
-// TestManagerEnableWithoutInit ensures server enable works with only the
-// embedded systemd template — no `repoforge init`, no config/templates dir.
 func TestManagerEnableWithoutInit(t *testing.T) {
 	home := t.TempDir()
-	// Only repo.yaml exists (simulating init v2 output); no config/templates.
-	if err := os.MkdirAll(filepath.Join(home, "config"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "config", "repo.yaml"), []byte(`schema_version: 2
-paths:
-  repo_dir: `+filepath.Join(home, "repos")+`
-repositories:
-  - name: rocky
-    backend: rpm
-    upstream:
-      url: http://example.invalid
-    sync:
-      enabled: true
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := repo.Load(home)
+	cfg, err := config.Load(home)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(home, "config", "templates")); !os.IsNotExist(err) {
-		t.Fatalf("config/templates should not exist in init v2 layout")
 	}
 	cfg.Server.Systemd.ServiceFile = filepath.Join(t.TempDir(), "repoforge-server.service")
 	manager := NewManager(&fakeRunner{})

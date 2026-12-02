@@ -120,3 +120,54 @@ func TestManagerEnableWithoutInit(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlerMultiRepoDashboardAndSetupScript(t *testing.T) {
+	root := t.TempDir()
+	rpmDir := filepath.Join(root, "rocky-9", "x86_64", "repodata")
+	debDir := filepath.Join(root, "debian-12", "arm64")
+	if err := os.MkdirAll(rpmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(debDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rpmDir, "repomd.xml"), []byte("<repomd/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(debDir, "Packages.gz"), []byte("gz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := Handler(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Test dashboard "/"
+	req := httptest.NewRequest(http.MethodGet, "http://10.0.0.5:8080/", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"rocky-9/x86_64", "debian-12/arm64", "/setup.sh"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dashboard missing %q", want)
+		}
+	}
+
+	// Test /setup.sh
+	req2 := httptest.NewRequest(http.MethodGet, "http://10.0.0.5:8080/setup.sh", nil)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /setup.sh status = %d", rec2.Code)
+	}
+	script := rec2.Body.String()
+	for _, want := range []string{"#!/bin/sh", "rocky-9/x86_64|rpm|x86_64|rocky-9/x86_64", "debian-12/arm64|deb|arm64|debian-12/arm64"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("/setup.sh missing %q", want)
+		}
+	}
+}

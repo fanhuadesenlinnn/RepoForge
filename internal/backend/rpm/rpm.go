@@ -1,4 +1,5 @@
-// Package rpm implements the native RPM backend using dnf/yum and createrepo_c.
+// Package rpm implements the native RPM backend using dnf/yum, createrepo_c,
+// and the pure Go concurrent mirror engine.
 package rpm
 
 import (
@@ -15,7 +16,7 @@ import (
 	"github.com/fanhuadesenlinnn/RepoForge/internal/executor"
 )
 
-// Backend manages RPM offline repositories using host dnf/yum and createrepo_c.
+// Backend manages RPM offline repositories.
 type Backend struct {
 	runner executor.Runner
 }
@@ -43,7 +44,13 @@ func (b *Backend) VerifyRepo(profile *config.ProfileConfig) error {
 	return nil
 }
 
-// ListPackages lists all .rpm files in the repository directory.
+// CountPackages returns package count and total size in O(N) without spawning processes.
+func (b *Backend) CountPackages(profile *config.ProfileConfig) (int, int64, error) {
+	return backend.CountRepoPackages(profile.Repository.PackageDir, ".rpm")
+}
+
+// ListPackages lists all .rpm files in the repository directory using batched
+// `rpm -qp` calls (up to 200 files per invocation) instead of N serial forks.
 func (b *Backend) ListPackages(ctx context.Context, profile *config.ProfileConfig) ([]backend.PackageInfo, error) {
 	entries, err := os.ReadDir(profile.Repository.PackageDir)
 	if os.IsNotExist(err) {
@@ -66,36 +73,81 @@ func (b *Backend) ListPackages(ctx context.Context, profile *config.ProfileConfi
 		}
 	}
 	sort.Strings(files)
+	if len(files) == 0 {
+		return nil, nil
+	}
 
-	hasRPM := false
+	metaByFile := make(map[string]backend.PackageInfo, len(files))
 	if _, err := b.runner.LookPath("rpm"); err == nil {
-		hasRPM = true
+		const batchSize = 200
+		for start := 0; start < len(files); start += batchSize {
+			end := start + batchSize
+			if end > len(files) {
+				end = len(files)
+			}
+			batch := files[start:end]
+			args := append([]string{"-qp", "--qf", "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n"}, batch...)
+			res, err := b.runner.Run(ctx, executor.Command{
+				Name:    "rpm",
+				Args:    args,
+				Timeout: 60 * time.Second,
+			})
+			if err != nil {
+				continue
+			}
+			lines := strings.Split(strings.TrimRight(res.Stdout, "\n"), "\n")
+			if len(lines) == len(batch) {
+				for i, line := range lines {
+					parts := strings.Split(strings.TrimSpace(line), "\t")
+					if len(parts) == 3 {
+						base := filepath.Base(batch[i])
+						ver := strings.TrimPrefix(parts[1], "0:")
+						metaByFile[base] = backend.PackageInfo{
+							Name:    parts[0],
+							Version: ver,
+							Arch:    parts[2],
+							Size:    sizes[base],
+							File:    base,
+						}
+					}
+				}
+			}
+		}
 	}
 
 	pkgs := make([]backend.PackageInfo, 0, len(files))
 	for _, full := range files {
 		base := filepath.Base(full)
-		pkg := backend.PackageInfo{
-			Name: strings.TrimSuffix(base, ".rpm"),
-			Size: sizes[base],
-			File: base,
+		if p, ok := metaByFile[base]; ok {
+			pkgs = append(pkgs, p)
+			continue
 		}
-		if hasRPM {
-			res, err := b.runner.Run(ctx, executor.Command{
-				Name:    "rpm",
-				Args:    []string{"-qp", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n", full},
-				Timeout: 10 * time.Second,
-			})
-			if err == nil {
-				parts := strings.Split(strings.TrimSpace(res.Stdout), "\t")
-				if len(parts) == 3 {
-					pkg.Name = parts[0]
-					pkg.Version = parts[1]
-					pkg.Arch = parts[2]
-				}
-			}
-		}
-		pkgs = append(pkgs, pkg)
+		name, ver, arch := parseRPMFilename(base)
+		pkgs = append(pkgs, backend.PackageInfo{
+			Name:    name,
+			Version: ver,
+			Arch:    arch,
+			Size:    sizes[base],
+			File:    base,
+		})
 	}
 	return pkgs, nil
+}
+
+// parseRPMFilename parses fallback metadata from "name-version-release.arch.rpm".
+func parseRPMFilename(filename string) (name, version, arch string) {
+	s := strings.TrimSuffix(filename, ".rpm")
+	if dot := strings.LastIndexByte(s, '.'); dot > 0 {
+		arch = s[dot+1:]
+		s = s[:dot]
+	}
+	relIdx := strings.LastIndexByte(s, '-')
+	if relIdx <= 0 {
+		return s, "", arch
+	}
+	verIdx := strings.LastIndexByte(s[:relIdx], '-')
+	if verIdx <= 0 {
+		return s[:relIdx], s[relIdx+1:], arch
+	}
+	return s[:verIdx], s[verIdx+1:], arch
 }

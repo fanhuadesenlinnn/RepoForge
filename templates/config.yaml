@@ -1,12 +1,55 @@
-# RepoForge 配置文件（一般保持默认即可开箱即用）
+# RepoForge 唯一配置文件（一般保持默认即可开箱即用）
 
-# 局域网 HTTP 分发服务配置（离线机执行 repoforge server 时生效）
+# 局域网 HTTP 分发服务配置（单进程同时托管 repos/ 下所有系统与架构源）
 server:
   listen: 0.0.0.0:8080
-  public_url: auto          # auto = 自动探测本机局域网 IP；也可手写如 http://192.168.1.10:8080
+  public_url: auto            # auto = 自动探测本机局域网 IP；也可手写如 http://192.168.1.10:8080
 
-# 制作离线源选项（在线机执行 repoforge make 时生效）
+# 全局默认制作参数（所有仓库继承，单仓库可覆盖）
+defaults:
+  include_weak_deps: false    # 是否同时下载弱依赖/推荐依赖
+  keep_old: false             # 默认只保留每个包最新版本，自动清理旧版本
+  parallel_downloads: 10      # 并发下载数
+
+# ── 方式 A：单机快速制作（不配置下方 repos 时生效；也可直接在命令行传参）
 make:
-  include_weak_deps: false  # 是否同时下载弱依赖/推荐依赖（RPM Recommends / DEB Recommends）
-  package_dirs: []          # 可选：本地已有 rpm/deb 目录，制作时一并拷入并自动补齐缺失依赖
-  recursive: false          # 是否递归扫描 package_dirs 子目录
+  sync: none                  # none(按 packages) | upgrade(系统升级包) | newest(源内全部最新包) | all(源内所有包)
+  packages:                   # 支持混写：软件名、本地 .rpm/.deb 文件、本地包目录
+    - vim
+    - curl
+    - wget
+    - net-tools
+    # - ./my-rpms/
+
+# ── 方式 B：多系统 / 多架构批量制作（取消注释后一次 repoforge make 全部生成）
+# repos:
+#   # 示例 1：无容器跨系统多架构（在 Arch/任意 Linux 装 dnf 即可直连，或同步全部最新包）
+#   - name: rocky-9
+#     backend: rpm
+#     arch: [x86_64, aarch64]
+#     releasever: "9"
+#     sync: newest
+#     exclude: ["*-debuginfo", "*-debugsource"]
+#     upstream_repos:
+#       - https://mirrors.tuna.tsinghua.edu.cn/rocky/$releasever/BaseOS/$arch/os/
+#       - https://mirrors.tuna.tsinghua.edu.cn/rocky/$releasever/AppStream/$arch/os/
+#     packages:
+#       - ./custom-rpms/
+#
+#   # 示例 2：Debian 多架构（无容器装 apt 即可直连；支持混写软件名与本地目录）
+#   - name: debian-12
+#     backend: deb
+#     arch: [amd64, arm64]
+#     upstream_repos:
+#       - "deb [trusted=yes] https://mirrors.tuna.tsinghua.edu.cn/debian bookworm main contrib"
+#     packages:
+#       - vim
+#       - curl
+#
+#   # 示例 3：容器化跨系统（宿主机无需装 dnf/apt，自动调用 docker/podman）
+#   - name: ubuntu-24.04
+#     target: ubuntu:24.04
+#     arch: [amd64, arm64]
+#     packages:
+#       - curl
+#       - nginx

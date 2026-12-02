@@ -12,7 +12,6 @@ import (
 var directories = []string{
 	"bin",
 	"repos",
-	"cache",
 	"client",
 	"logs",
 }

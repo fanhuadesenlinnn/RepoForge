@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
@@ -16,9 +17,10 @@ func newListCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:     "list",
 		GroupID: groupInspect,
-		Short:   "列出本地离线源中的软件包",
+		Short:   "列出本地所有系统与架构离线源中的软件包",
 		Example: `  repoforge list
-  repoforge list --name rocky-9-x86_64`,
+  repoforge list --name rocky-9
+  repoforge list --name rocky-9/aarch64`,
 		Args: noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			homeDir, err := home.Detect(false)
@@ -34,9 +36,10 @@ func newListCommand() *cobra.Command {
 				return err
 			}
 			if repoName != "" {
+				want := strings.Trim(repoName, "/")
 				var filtered []config.DiscoveredRepo
 				for _, r := range repos {
-					if r.Name == repoName {
+					if r.Name == want || r.RepoName == want {
 						filtered = append(filtered, r)
 					}
 				}
@@ -56,7 +59,7 @@ func newListCommand() *cobra.Command {
 				if err != nil {
 					continue
 				}
-				profile := config.BuildProfileForBackend(cfg, r.Name, r.Backend, "", "", "")
+				profile := config.BuildProfileForBackend(cfg, r.Name, r.Backend, "", "", r.Arch)
 				pkgs, err := b.ListPackages(command.Context(), profile)
 				if err != nil {
 					return err
@@ -80,6 +83,6 @@ func newListCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.Flags().StringVar(&repoName, "name", "", "只列出指定离线源的软件包")
+	command.Flags().StringVar(&repoName, "name", "", "只列出指定离线源的软件包（支持 rocky-9 或 rocky-9/x86_64）")
 	return command
 }

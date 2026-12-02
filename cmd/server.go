@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
@@ -21,12 +22,12 @@ func newServerCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:     "server",
 		GroupID: groupOffline,
-		Short:   "启停局域网只读 HTTP 软件源服务",
-		Long: `将本机上的离线源通过只读 HTTP（仅允许 GET/HEAD）共享给局域网内的其他机器。
-启动服务时会自动生成其他机器可直接复制使用的 .repo / .list 客户端配置。`,
-		Example: `  repoforge server start        # 前台临时启动 HTTP 服务
+		Short:   "启停局域网只读 HTTP 多源托管服务",
+		Long: `单个进程同时托管 repos/ 下的所有系统、所有格式（RPM + DEB）与所有架构软件源。
+内置首页总览与 /setup.sh 一行命令自动接入（自动识别客户端系统与架构），并同步生成静态 .repo / .list 客户端配置。`,
+		Example: `  repoforge server start        # 前台启动多源 HTTP 服务
   sudo repoforge server enable  # 安装并启动 systemd 常驻服务
-  repoforge server status       # 查看服务状态与客户端接入方式`,
+  repoforge server status       # 查看服务状态与局域网接入方式`,
 	}
 	command.AddCommand(
 		newServerStartCommand(),
@@ -41,7 +42,7 @@ func newServerCommand() *cobra.Command {
 func newServerStartCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "start",
-		Short: "前台启动只读 HTTP 软件源服务",
+		Short: "前台启动只读 HTTP 多源服务",
 		Args:  noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			homeDir, err := home.Detect(false)
@@ -71,7 +72,7 @@ func newServerStartCommand() *cobra.Command {
 func newServerEnableCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "enable",
-		Short: "安装并启动 systemd 常驻 HTTP 服务（需 root）",
+		Short: "安装并启动 systemd 常驻 HTTP 多源服务（需 root）",
 		Args:  noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			homeDir, err := home.Detect(false)
@@ -161,7 +162,7 @@ func newServerDisableCommand() *cobra.Command {
 func newServerStatusCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "查看 HTTP 服务状态、局域网地址与可用离线源",
+		Short: "查看 HTTP 多源服务状态、局域网地址与托管的离线源",
 		Args:  noArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			homeDir, err := home.Detect(false)
@@ -181,18 +182,20 @@ func newServerStatusCommand() *cobra.Command {
 			fmt.Fprintf(command.OutOrStdout(), "监听地址: %s\n", cfg.Server.Listen)
 			fmt.Fprintf(command.OutOrStdout(), "源根目录: %s\n", cfg.Server.Root)
 			if urlErr == nil {
-				fmt.Fprintf(command.OutOrStdout(), "访问地址: %s\n", publicURL)
+				base := strings.TrimRight(publicURL, "/")
+				fmt.Fprintf(command.OutOrStdout(), "访问地址: %s\n", base)
+				fmt.Fprintf(command.OutOrStdout(), "一行接入: curl -fsSL %s/setup.sh | sudo sh\n", base)
 			}
 			repos, _ := config.DiscoverRepos(cfg)
 			if len(repos) == 0 {
-				fmt.Fprintln(command.OutOrStdout(), "可用源:   (暂无，请先运行 repoforge make)")
+				fmt.Fprintln(command.OutOrStdout(), "托管源:   (暂无，请先运行 repoforge make)")
 			} else {
-				fmt.Fprintln(command.OutOrStdout(), "可用源:")
+				fmt.Fprintf(command.OutOrStdout(), "托管源 (%d 个，单进程同时提供):\n", len(repos))
 				for _, r := range repos {
 					if urlErr == nil {
-						fmt.Fprintf(command.OutOrStdout(), "  - %-24s (%s)  %s/%s\n", r.Name, r.Backend, publicURL, r.Name)
+						fmt.Fprintf(command.OutOrStdout(), "  - %-26s (%s/%s)  %s/%s\n", r.Name, r.Backend, r.Arch, strings.TrimRight(publicURL, "/"), r.URLPath)
 					} else {
-						fmt.Fprintf(command.OutOrStdout(), "  - %-24s (%s)\n", r.Name, r.Backend)
+						fmt.Fprintf(command.OutOrStdout(), "  - %-26s (%s/%s)\n", r.Name, r.Backend, r.Arch)
 					}
 				}
 			}
@@ -217,7 +220,7 @@ func generateClientConfigs(cfg *config.Config, runner executor.Runner, publicURL
 		if err != nil {
 			continue
 		}
-		profile := config.BuildProfileForBackend(cfg, r.Name, r.Backend, "", "", "")
+		profile := config.BuildProfileForBackend(cfg, r.Name, r.Backend, "", "", r.Arch)
 		if err := b.GenerateClientRepo(cfg, profile, publicURL); err != nil {
 			return out, err
 		}
@@ -227,18 +230,20 @@ func generateClientConfigs(cfg *config.Config, runner executor.Runner, publicURL
 }
 
 func printServerGuide(w io.Writer, cfg *config.Config, publicURL string, clients []generatedClient) {
-	fmt.Fprintf(w, "\n局域网软件源已就绪:\n  监听地址: %s\n  访问地址: %s\n  源根目录: %s\n",
-		cfg.Server.Listen, publicURL, cfg.Server.Root)
+	base := strings.TrimRight(publicURL, "/")
+	fmt.Fprintf(w, "\n局域网多源 HTTP 服务已就绪:\n  监听地址: %s\n  访问地址: %s\n  源根目录: %s\n",
+		cfg.Server.Listen, base, cfg.Server.Root)
+	fmt.Fprintf(w, "\n内网客户端一行命令自动接入（自动识别 RPM/DEB 与系统架构）:\n  curl -fsSL %s/setup.sh | sudo sh\n", base)
 	if len(clients) == 0 {
-		fmt.Fprintln(w, "\n提示: 当前 repos/ 下还没有已制作的离线源。")
+		fmt.Fprintln(w, "\n提示: 当前 repos/ 下还没有已制作的离线源，后续新增源无需重启服务即可生效。")
 		return
 	}
-	fmt.Fprintln(w, "\n其他内网机器接入方式（已自动生成客户端配置文件）:")
+	fmt.Fprintf(w, "\n已托管 %d 个软件源（同时已生成静态客户端配置）:\n", len(clients))
 	for _, c := range clients {
 		if c.Repo.Backend == "rpm" {
-			fmt.Fprintf(w, "  [%s] 复制 %s 到客户端 /etc/yum.repos.d/\n", c.Repo.Name, c.OutFile)
+			fmt.Fprintf(w, "  - %-24s (%s) -> %s/%s  [配置: %s]\n", c.Repo.Name, c.Repo.Backend, base, c.Repo.URLPath, c.OutFile)
 		} else {
-			fmt.Fprintf(w, "  [%s] 复制 %s 到客户端 /etc/apt/sources.list.d/\n", c.Repo.Name, c.OutFile)
+			fmt.Fprintf(w, "  - %-24s (%s) -> %s/%s  [配置: %s]\n", c.Repo.Name, c.Repo.Backend, base, c.Repo.URLPath, c.OutFile)
 		}
 	}
 }

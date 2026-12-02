@@ -2,7 +2,7 @@
 
 build:
 	mkdir -p bin
-	go build -o bin/repoforge .
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/repoforge .
 
 test:
 	go test ./...

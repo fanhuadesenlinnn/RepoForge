@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,10 +22,19 @@ type repoTemplateData struct {
 	BaseURL  string
 }
 
+const rpmBackupDirName = ".repoforge-backup"
+
 // EnableLocalRepo writes the RPM file:// repository file and refreshes its cache.
-func (b *Backend) EnableLocalRepo(ctx context.Context, _ *config.Config, profile *config.ProfileConfig) error {
+// When only is true, other .repo files in the same directory are backed up into
+// .repoforge-backup/ so `dnf install <pkg>` works offline without extra flags.
+func (b *Backend) EnableLocalRepo(ctx context.Context, _ *config.Config, profile *config.ProfileConfig, only bool) error {
 	if err := b.VerifyRepo(profile); err != nil {
 		return err
+	}
+	if only {
+		if err := backupOtherRPMRepos(profile.LocalRepo.RepoFile); err != nil {
+			return err
+		}
 	}
 	raw, err := templates.Read("rpm-local.repo.tpl")
 	if err != nil {
@@ -63,8 +73,12 @@ func (b *Backend) EnableLocalRepo(ctx context.Context, _ *config.Config, profile
 	return nil
 }
 
-// DisableLocalRepo disables or deletes the managed RPM local repository file.
+// DisableLocalRepo disables or deletes the managed RPM local repository file
+// and restores any system .repo files previously backed up by `--only`.
 func (b *Backend) DisableLocalRepo(_ context.Context, _ *config.Config, profile *config.ProfileConfig, remove bool) error {
+	if err := restoreBackedUpRPMRepos(profile.LocalRepo.RepoFile); err != nil {
+		return err
+	}
 	path := profile.LocalRepo.RepoFile
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -98,4 +112,53 @@ func (b *Backend) GenerateClientRepo(_ *config.Config, profile *config.ProfileCo
 		return err
 	}
 	return fileutil.WriteFile(profile.ClientRepo.Output, content, 0o644, true)
+}
+
+func backupOtherRPMRepos(managedRepoFile string) error {
+	reposDir := filepath.Dir(managedRepoFile)
+	managedBase := filepath.Base(managedRepoFile)
+	backupDir := filepath.Join(reposDir, rpmBackupDirName)
+
+	entries, err := os.ReadDir(reposDir)
+	if err != nil {
+		return fmt.Errorf("读取 %s 失败: %w", reposDir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".repo") || e.Name() == managedBase {
+			continue
+		}
+		if err := fileutil.EnsureDir(backupDir, 0o755); err != nil {
+			return err
+		}
+		src := filepath.Join(reposDir, e.Name())
+		dst := filepath.Join(backupDir, e.Name())
+		if err := os.Rename(src, dst); err != nil {
+			return fmt.Errorf("备份系统源 %s 失败: %w", src, err)
+		}
+	}
+	return nil
+}
+
+func restoreBackedUpRPMRepos(managedRepoFile string) error {
+	reposDir := filepath.Dir(managedRepoFile)
+	backupDir := filepath.Join(reposDir, rpmBackupDirName)
+	entries, err := os.ReadDir(backupDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("读取备份目录 %s 失败: %w", backupDir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		src := filepath.Join(backupDir, e.Name())
+		dst := filepath.Join(reposDir, e.Name())
+		if err := os.Rename(src, dst); err != nil {
+			return fmt.Errorf("还原系统源 %s 失败: %w", dst, err)
+		}
+	}
+	_ = os.Remove(backupDir)
+	return nil
 }

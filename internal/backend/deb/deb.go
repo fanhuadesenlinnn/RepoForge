@@ -1,4 +1,5 @@
-// Package deb implements the native DEB backend using apt-get and dpkg-scanpackages.
+// Package deb implements the DEB backend using apt-get, the built-in pure Go
+// concurrent Packages indexer, and the pure Go concurrent mirror engine.
 package deb
 
 import (
@@ -8,14 +9,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/fanhuadesenlinnn/RepoForge/internal/backend"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/config"
+	"github.com/fanhuadesenlinnn/RepoForge/internal/debpkg"
 	"github.com/fanhuadesenlinnn/RepoForge/internal/executor"
 )
 
-// Backend manages DEB offline repositories using host apt-get and dpkg-scanpackages.
+// Backend manages DEB offline repositories.
 type Backend struct {
 	runner executor.Runner
 }
@@ -45,7 +46,14 @@ func (b *Backend) VerifyRepo(profile *config.ProfileConfig) error {
 	return nil
 }
 
+// CountPackages returns package count and total size in O(N) without spawning processes.
+func (b *Backend) CountPackages(profile *config.ProfileConfig) (int, int64, error) {
+	return backend.CountRepoPackages(profile.Repository.PackageDir, ".deb")
+}
+
 // ListPackages lists all .deb files in the repository directory.
+// Fast path: parses the already-generated Packages index file in memory (<1ms).
+// Fallback: reads control metadata via pure Go / dpkg-deb when no index exists.
 func (b *Backend) ListPackages(ctx context.Context, profile *config.ProfileConfig) ([]backend.PackageInfo, error) {
 	entries, err := os.ReadDir(profile.Repository.PackageDir)
 	if os.IsNotExist(err) {
@@ -61,41 +69,49 @@ func (b *Backend) ListPackages(ctx context.Context, profile *config.ProfileConfi
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".deb") {
 			continue
 		}
-		full := filepath.Join(profile.Repository.PackageDir, entry.Name())
-		files = append(files, full)
+		files = append(files, entry.Name())
 		if info, err := entry.Info(); err == nil {
 			sizes[entry.Name()] = info.Size()
 		}
 	}
 	sort.Strings(files)
+	if len(files) == 0 {
+		return nil, nil
+	}
 
-	hasDpkgDeb := false
-	if _, err := b.runner.LookPath("dpkg-deb"); err == nil {
-		hasDpkgDeb = true
+	indexed := make(map[string]debpkg.Stanza, len(files))
+	if f, err := os.Open(filepath.Join(profile.Repository.PackageDir, "Packages")); err == nil {
+		if stanzas, parseErr := debpkg.ParsePackagesIndex(f); parseErr == nil {
+			for _, s := range stanzas {
+				indexed[filepath.Base(s.Filename)] = s
+			}
+		}
+		_ = f.Close()
 	}
 
 	pkgs := make([]backend.PackageInfo, 0, len(files))
-	for _, full := range files {
-		base := filepath.Base(full)
+	for _, base := range files {
+		if s, ok := indexed[base]; ok && s.Package != "" {
+			pkgs = append(pkgs, backend.PackageInfo{
+				Name:    s.Package,
+				Version: s.Version,
+				Arch:    s.Architecture,
+				Size:    sizes[base],
+				File:    base,
+			})
+			continue
+		}
 		pkg := backend.PackageInfo{
 			Name: strings.TrimSuffix(base, ".deb"),
 			Size: sizes[base],
 			File: base,
 		}
-		if hasDpkgDeb {
-			res, err := b.runner.Run(ctx, executor.Command{
-				Name:    "dpkg-deb",
-				Args:    []string{"-W", "-f", "${Package}\t${Version}\t${Architecture}\n", full},
-				Timeout: 10 * time.Second,
-			})
-			if err == nil {
-				parts := strings.Split(strings.TrimSpace(res.Stdout), "\t")
-				if len(parts) == 3 {
-					pkg.Name = parts[0]
-					pkg.Version = parts[1]
-					pkg.Arch = parts[2]
-				}
+		if control, err := debpkg.ReadControl(ctx, b.runner, filepath.Join(profile.Repository.PackageDir, base)); err == nil {
+			if n := debpkg.ParseField(control, "Package"); n != "" {
+				pkg.Name = n
 			}
+			pkg.Version = debpkg.ParseField(control, "Version")
+			pkg.Arch = debpkg.ParseField(control, "Architecture")
 		}
 		pkgs = append(pkgs, pkg)
 	}

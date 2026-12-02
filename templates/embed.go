@@ -3,7 +3,7 @@ package templates
 
 import "embed"
 
-//go:embed config.yaml packages.yaml repoforge-server.service.tpl rpm-local.repo.tpl rpm-client.repo.tpl deb-local.list.tpl deb-client.list.tpl
+//go:embed config.yaml repoforge-server.service.tpl rpm-local.repo.tpl rpm-client.repo.tpl deb-local.list.tpl deb-client.list.tpl
 var fs embed.FS
 
 // Asset describes an embedded file written during `repoforge init`.
@@ -13,11 +13,10 @@ type Asset struct {
 	Mode        uint32
 }
 
-// Assets returns the minimal set of user-facing config files initialized on disk.
+// Assets returns the single user-facing config file initialized on disk.
 func Assets() []Asset {
 	return []Asset{
 		{Source: "config.yaml", Destination: "config/config.yaml", Mode: 0o644},
-		{Source: "packages.yaml", Destination: "config/packages.yaml", Mode: 0o644},
 	}
 }
 

@@ -21,9 +21,9 @@ type Backend interface {
 	Name() string
 	Check(context.Context, *config.ProfileConfig) error
 	Make(context.Context, *config.Config, *config.ProfileConfig, []string) error
-	MakeUpgrade(context.Context, *config.Config, *config.ProfileConfig) error
 	ListPackages(context.Context, *config.ProfileConfig) ([]PackageInfo, error)
-	EnableLocalRepo(context.Context, *config.Config, *config.ProfileConfig) error
+	CountPackages(*config.ProfileConfig) (int, int64, error)
+	EnableLocalRepo(context.Context, *config.Config, *config.ProfileConfig, bool) error
 	DisableLocalRepo(context.Context, *config.Config, *config.ProfileConfig, bool) error
 	GenerateClientRepo(*config.Config, *config.ProfileConfig, string) error
 	VerifyRepo(*config.ProfileConfig) error

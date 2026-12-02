@@ -1,116 +1,102 @@
 # RepoForge
 
-RepoForge 是一个面向离线、内网和隔离网络环境的 **Linux 软件源制作与分发工具**。
+RepoForge 是一个面向离线、内网和隔离网络环境的 **多系统、多架构 Linux 软件源制作与分发工具**。
 
-它直接调用本机成熟的包管理器（`dnf`/`yum` + `createrepo_c`，或 `apt-get` + `dpkg-scanpackages`），保证依赖求解与仓库索引 100% 准确；同时将可执行文件、配置、软件包与客户端配置收敛在同一个自包含目录中，**在线制作完成后整体复制到离线机器即可直接使用**。
+它结合了**本机原生包管理器求解（100% 依赖准确）**、**纯 Go 并发镜像与 DEB 索引引擎（零外部依赖、极速同步）**与**跨平台双模式（无容器直连 + Docker/Podman 容器）**，让一台机器即可为整个内网的 RPM / DEB、x86_64 / ARM64 机器制作、瘦身导出并单进程统一托管离线软件源。
 
-## 特点
+## 核心特点
 
-- **开箱即用**：自动识别当前 Linux 发行版、架构和包管理器（支持 Rocky / CentOS / Kylin / openEuler / Debian / Ubuntu 及各类国产发行版），无需手写上游镜像 URL 或复杂 profile。
-- **极简命令**：只有 7 个核心命令，敲一次 `repoforge --help` 即可看懂全流程。
-- **按需制作与系统升级**：支持命令行直接指定软件、读取 `packages.yaml`、本地 rpm/deb 目录自动补齐依赖、制作当前系统全量升级源。
-- **即插即用分发**：离线机器支持一键启用本机 `file://` 源，或启动内置只读 HTTP 服务（含 systemd 托管与客户端配置自动生成）供局域网多机共享。
+- **单一极简配置**：只有 1 个 `config/config.yaml`，同时支持单机快速制作与多系统/多架构批量配置；软件名、本地 `.rpm`/`.deb` 文件与目录直接混写自动识别。
+- **4 种包同步策略**：支持按需指定软件（`none`）、当前系统或离线快照升级（`upgrade`）、同步上游源全部最新包（`newest`）、同步上游源所有包含历史版（`all`）。
+- **分目录多系统多架构**：按 `repos/<系统名>/<架构>/` 严格隔离，支持 `arch: [x86_64, aarch64]` 自动展开与 `$arch` / `$releasever` 变量替换。
+- **跨发行版制作（支持 Arch Linux 等任意系统）**：
+  - **无容器直连**：在 Arch Linux 等系统上安装 `dnf` 或 `apt-get`，配置 `backend` + `upstream_repos` 即可直接制作；`sync: newest|all` 更是纯 Go 零依赖直接并发拉取。
+  - **容器化兜底（`--target`）**：无需安装 `dnf`/`apt`，自动调用 `docker`/`podman`（含 `--platform` 跨架构）在目标发行版容器内制作。
+- **单进程多源托管 + 一行命令接入**：一个 `repoforge server` 同时托管所有 RPM/DEB/多架构源；内置首页总览与 `/setup.sh`，客户端执行 `curl -fsSL http://<ip>:8080/setup.sh | sudo sh` 自动识别系统与架构一步接入。
+- **极速与瘦身**：
+  - 纯 Go 多核并发生成 DEB `Packages`/`Packages.gz`（免 `dpkg-scanpackages`）；`createrepo_c` 多核+缓存；零 fork 统计；硬链接零拷贝导入；自动清理同包旧版本。
+  - 缓存目录自动与分发目录隔离；`repoforge export` 支持 `--since manifest.json` **增量差量导出**。
+  - 离线机 `repoforge use --only` 自动安全备份并屏蔽公网源（DEB 仅刷新本机源，断网 1 秒完成绝不超时），`--disable` 一键还原。
 
 ## 快速开始
 
-### 1. 安装（在线机器）
-
-从 [Releases](https://github.com/fanhuadesenlinnn/RepoForge/releases) 下载对应架构的压缩包并解压：
+### 1. 在线制作
 
 ```bash
-sudo tar -C /opt -xzf repoforge_linux_amd64.tar.gz
-export PATH="/opt/repoforge/bin:$PATH"
-```
+# 方式 A：直接混写软件名与本地包/目录（自动下载全部依赖并生成索引）
+repoforge make vim curl ./my-rpms/
 
-### 2. 制作离线源（在线机器）
+# 方式 B：制作当前系统升级源（或按离线机快照精准制作）
+repoforge make --upgrade
+repoforge make --upgrade --from-snapshot host.snap
 
-```bash
-# 方式 A：直接指定要打包的软件（自动下载全部依赖并生成索引）
-repoforge make vim curl
+# 方式 C：同步上游源全部最新包 / 所有包
+repoforge make --sync newest
+repoforge make --sync all
 
-# 方式 B：初始化示例配置，编辑 config/packages.yaml 后制作
+# 方式 D：在 Arch Linux 等任意系统上跨发行版/跨架构制作
+repoforge make --target rockylinux:9 --arch aarch64 vim curl
+repoforge make --backend rpm --arch x86_64 --releasever 9 \
+  --upstream https://mirrors.tuna.tsinghua.edu.cn/rocky/9/BaseOS/x86_64/os/ vim
+
+# 方式 E：初始化唯一配置文件 config/config.yaml，批量制作多系统/多架构源
 repoforge init
-vi /opt/repoforge/config/packages.yaml
-repoforge make
-
-# 方式 C：把已有本地 rpm/deb 目录拷入并自动补齐缺失依赖
-repoforge make --from-dir /path/to/rpms
-
-# 方式 D：制作当前系统的全量升级离线源
-repoforge make-upgrade
+vi config/config.yaml
+repoforge make --dry-run   # 预览制作矩阵
+repoforge make             # 一键全部制作
 ```
 
-查看已制作的离线源内容：
+### 2. 瘦身导出到离线机（支持增量差量包）
 
 ```bash
-repoforge list
+# 首次全量瘦身导出（自动排除 cache/ 和 logs/）
+repoforge export -o offline-full.tar.gz --manifest v1.json
+
+# 后续仅导出新增/变更的包与最新索引
+repoforge export -o offline-delta.tar.gz --since v1.json --manifest v2.json
 ```
 
-### 3. 复制到离线机器并启用
-
-将整个 `/opt/repoforge` 目录复制到离线机器：
+### 3. 离线机启用与局域网多源托管
 
 ```bash
-scp -r /opt/repoforge root@offline-host:/opt/repoforge
+# 选项 1：仅本机使用（--only 自动屏蔽公网源，断网直接 dnf/apt install，--disable 一键还原）
+sudo repoforge use --only
+
+# 选项 2：单进程托管 repos/ 下所有系统与架构源
+sudo repoforge server enable
+repoforge server status
+
+# 其他内网机器一行命令自动接入（自动匹配对应系统与架构源）
+curl -fsSL http://<server-ip>:8080/setup.sh | sudo sh
 ```
 
-在离线机器上二选一：
+### 4. 离线机快照精准升级（无需同构在线机）
 
 ```bash
-# 选项 1：仅在本机启用 file:// 离线源
-sudo /opt/repoforge/bin/repoforge use
+# 离线机导出已装包快照（仅几十 KB）
+repoforge snapshot -o host.snap
 
-# 选项 2：作为局域网只读 HTTP 软件源（自动生成客户端 .repo / .list 配置）
-sudo /opt/repoforge/bin/repoforge server enable
-/opt/repoforge/bin/repoforge server status
+# 带到联网机为该离线机精准制作升级源
+repoforge make --upgrade --from-snapshot host.snap
 ```
 
-## 命令一览
+## 目录结构（多系统多架构隔离）
 
 ```text
-在线制作（联网机器）:
-  repoforge init                         初始化目录并生成示例配置
-  repoforge make [packages...]           下载指定软件及依赖，生成离线源
-  repoforge make --from-dir DIR          从本地包目录导入并补齐缺失依赖
-  repoforge make-upgrade                 下载当前系统可升级包，生成升级离线源
-
-离线使用（离线机器）:
-  sudo repoforge use                     启用本机 file:// 离线源
-  sudo repoforge use --disable           禁用本机离线源
-  sudo repoforge use --disable --remove  禁用并删除配置文件
-  repoforge server start                 前台启动只读 HTTP 软件源服务
-  sudo repoforge server enable           安装并启动 systemd 常驻 HTTP 服务
-  sudo repoforge server stop             停止 systemd 服务
-  sudo repoforge server disable          禁用并删除 systemd 服务
-  repoforge server status                查看服务状态与局域网访问地址
-
-查看与检查:
-  repoforge list                         列出本地离线源中的软件包
-  repoforge check                        检查系统环境、依赖工具与仓库状态
+repos/
+├── rocky-9/
+│   ├── x86_64/          # 独立 RPM 源（含 repodata/）
+│   └── aarch64/         # 独立 RPM 源（含 repodata/）
+└── debian-12/
+    ├── amd64/           # 独立 DEB 源（含 Packages / Packages.gz）
+    └── arm64/           # 独立 DEB 源（含 Packages / Packages.gz）
 ```
 
-## 配置文件
-
-`repoforge init` 只生成 2 个极简配置文件（一般保持默认即可）：
-
-- `config/packages.yaml`：直接填写软件包名列表。
-- `config/config.yaml`：配置 HTTP 服务监听地址与可选制作参数（如 `include_weak_deps`、`package_dirs`）。
-
-所有 systemd unit、`.repo` 与 `.list` 模板均内置于二进制文件中。
-
-## 系统依赖
-
-- **RPM 系统**：`dnf` 或 `yum`，以及 `createrepo_c`（安装：`sudo dnf install -y createrepo_c`）
-- **DEB 系统**：`apt-get`，以及 `dpkg-scanpackages`（安装：`sudo apt-get install -y dpkg-dev`）
-
-运行 `repoforge check` 可自动检查缺少的工具并给出安装命令。
-
-## 开发
+## 开发与验证
 
 需要 Go 1.24+：
 
 ```bash
-go test -race ./...
-go vet ./...
-go build -o bin/repoforge .
+make check   # gofmt + go test -race ./... + go vet ./...
+make build   # 编译瘦身静态二进制 bin/repoforge
 ```

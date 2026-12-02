@@ -21,6 +21,9 @@ func Default(home string) *Config {
 			Readonly:         true,
 			DirectoryListing: true,
 		},
+		Defaults: DefaultsConfig{
+			ParallelDownloads: 10,
+		},
 	}
 	applyDefaults(cfg, home)
 	return cfg
@@ -55,13 +58,23 @@ func applyDefaults(cfg *Config, home string) {
 		cfg.Paths.RepoDir = filepath.Join(home, "repos")
 	}
 	if cfg.Paths.CacheDir == "" {
-		cfg.Paths.CacheDir = filepath.Join(home, "cache")
+		// Isolate build caches outside the portable RepoForge directory so
+		// copying /opt/repoforge to an offline host doesn't carry cache bloat.
+		if userCache, err := os.UserCacheDir(); err == nil && userCache != "" {
+			cfg.Paths.CacheDir = filepath.Join(userCache, "repoforge")
+		} else {
+			cfg.Paths.CacheDir = filepath.Join(os.TempDir(), "repoforge-cache")
+		}
 	}
 	if cfg.Paths.ClientDir == "" {
 		cfg.Paths.ClientDir = filepath.Join(home, "client")
 	}
 	if cfg.Paths.LogDir == "" {
 		cfg.Paths.LogDir = filepath.Join(home, "logs")
+	}
+
+	if cfg.Defaults.ParallelDownloads <= 0 {
+		cfg.Defaults.ParallelDownloads = 10
 	}
 
 	if cfg.Server.Listen == "" {
@@ -86,22 +99,34 @@ func applyDefaults(cfg *Config, home string) {
 	}
 }
 
-// LoadPackages reads config/packages.yaml under home. If the file does not
-// exist, it returns an empty PackagesConfig so CLI package arguments still work.
-func LoadPackages(home string) (*PackagesConfig, error) {
+// LoadLegacyPackages reads legacy config/packages.yaml if present.
+// Returns (nil, false, nil) when the legacy file does not exist.
+func LoadLegacyPackages(home string) (*PackagesConfig, bool, error) {
 	path := filepath.Join(home, "config", "packages.yaml")
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return &PackagesConfig{}, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("读取软件包列表 %s 失败: %w", path, err)
+		return nil, true, fmt.Errorf("读取旧版软件包列表 %s 失败: %w", path, err)
 	}
 	var pc PackagesConfig
 	if err := yaml.Unmarshal(data, &pc); err != nil {
-		return nil, fmt.Errorf("解析软件包列表 %s 失败: %w", path, err)
+		return nil, true, fmt.Errorf("解析旧版软件包列表 %s 失败: %w", path, err)
 	}
-	return &pc, nil
+	return &pc, true, nil
+}
+
+// LoadPackages reads config/packages.yaml under home (kept for backward compatibility).
+func LoadPackages(home string) (*PackagesConfig, error) {
+	pc, exists, err := LoadLegacyPackages(home)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return &PackagesConfig{}, nil
+	}
+	return pc, nil
 }
 
 // ForProfile returns the package list for profileName, merging top-level
@@ -134,62 +159,263 @@ func (pc *PackagesConfig) ForProfile(profileName string) []string {
 
 var unsafeNameChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
-// DefaultRepoName derives a clean, readable repository name from the current
-// Linux host, e.g. "kylin-v10-x86_64", "rocky-9-x86_64", "debian-12-amd64".
-func DefaultRepoName(sys detect.System) string {
+// SanitizeName cleans a repository name segment.
+func SanitizeName(name string) string {
+	name = strings.TrimSpace(name)
+	name = unsafeNameChars.ReplaceAllString(name, "-")
+	return strings.Trim(name, "-")
+}
+
+// NormalizeArchForBackend normalizes common architecture aliases for the given backend.
+// RPM uses x86_64 / aarch64; DEB uses amd64 / arm64.
+func NormalizeArchForBackend(arch, backend string) string {
+	a := strings.ToLower(strings.TrimSpace(arch))
+	switch a {
+	case "x86_64", "amd64", "x64":
+		if backend == "deb" {
+			return "amd64"
+		}
+		return "x86_64"
+	case "aarch64", "arm64":
+		if backend == "deb" {
+			return "arm64"
+		}
+		return "aarch64"
+	default:
+		return a
+	}
+}
+
+// DockerPlatformForArch maps an architecture string to a Docker/Podman --platform value.
+func DockerPlatformForArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "x86_64", "amd64", "x64":
+		return "linux/amd64"
+	case "aarch64", "arm64":
+		return "linux/arm64"
+	default:
+		return ""
+	}
+}
+
+// InferBackendFromImage guesses "rpm" or "deb" from a container image name.
+func InferBackendFromImage(image string) string {
+	lower := strings.ToLower(image)
+	for _, kw := range []string{"debian", "ubuntu", "kali", "uos", "deepin", "mint"} {
+		if strings.Contains(lower, kw) {
+			return "deb"
+		}
+	}
+	for _, kw := range []string{"rocky", "centos", "almalinux", "alma", "rhel", "fedora", "kylin", "openeuler", "anolis", "opencloudos", "oraclelinux"} {
+		if strings.Contains(lower, kw) {
+			return "rpm"
+		}
+	}
+	return ""
+}
+
+// DefaultRepoBaseName derives a clean OS/version repository name (without arch),
+// e.g. "kylin-v10", "rocky-9", "debian-12".
+func DefaultRepoBaseName(sys detect.System) string {
 	id := strings.ToLower(strings.TrimSpace(sys.ID))
 	if id == "" {
 		id = "linux"
 	}
 	ver := strings.TrimSpace(sys.VersionID)
 	if sys.Backend == "rpm" && strings.Contains(ver, ".") {
-		// e.g. Rocky 9.4 -> 9, openEuler 22.03 kept when minor matters, Kylin V10 -> v10
 		if id != "openeuler" {
 			ver = strings.SplitN(ver, ".", 2)[0]
 		}
 	}
 	ver = strings.ToLower(ver)
-	arch := sys.RPMArch
-	if sys.Backend == "deb" {
-		arch = sys.DEBArch
-	}
-	if arch == "" {
-		arch = sys.RawArch
-	}
 	parts := []string{id}
 	if ver != "" {
 		parts = append(parts, ver)
 	}
+	return SanitizeName(strings.Join(parts, "-"))
+}
+
+// DefaultRepoName derives a repository identifier from the current Linux host.
+// It uses the multi-arch path format "<os>-<ver>/<arch>", e.g. "rocky-9/x86_64".
+func DefaultRepoName(sys detect.System) string {
+	base := DefaultRepoBaseName(sys)
+	arch := archForBackend(sys, sys.Backend)
 	if arch != "" {
-		parts = append(parts, arch)
+		return base + "/" + arch
 	}
-	name := strings.Join(parts, "-")
-	name = unsafeNameChars.ReplaceAllString(name, "-")
-	return strings.Trim(name, "-")
+	return base
+}
+
+// ExpandRepoURL substitutes $arch, ${arch}, $basearch, ${basearch},
+// $releasever, ${releasever} in an upstream repository URL or APT source line.
+func ExpandRepoURL(raw, arch, releasever string) string {
+	r := strings.NewReplacer(
+		"${arch}", arch,
+		"$arch", arch,
+		"${basearch}", arch,
+		"$basearch", arch,
+		"${releasever}", releasever,
+		"$releasever", releasever,
+	)
+	return r.Replace(raw)
 }
 
 // BuildProfile builds a ready-to-use ProfileConfig from the detected Linux
-// system and global Config. Works on any RPM or DEB distribution without
-// requiring a pre-written profile YAML file.
+// system and global Config for single-repo usage.
 func BuildProfile(cfg *Config, sys detect.System, repoName string) (*ProfileConfig, error) {
-	backend := sys.Backend
-	if backend != "rpm" && backend != "deb" {
-		return nil, fmt.Errorf("未识别到支持的包管理器（仅支持 RPM 的 dnf/yum 或 DEB 的 apt-get）")
+	spec := cfg.Make
+	if strings.TrimSpace(repoName) != "" {
+		spec.Name = strings.TrimSpace(repoName)
 	}
-	name := strings.TrimSpace(repoName)
-	if name == "" {
-		name = DefaultRepoName(sys)
+	profiles, err := ExpandSpec(cfg, spec, sys)
+	if err != nil {
+		return nil, err
 	}
-	return BuildProfileForBackend(cfg, name, backend, sys.ID, sys.VersionID, archForBackend(sys, backend)), nil
+	return profiles[0], nil
 }
 
-// BuildProfileForBackend constructs a ProfileConfig for a known repository name
-// and backend (used both during make and when enabling/serving discovered repos).
-func BuildProfileForBackend(cfg *Config, name, backend, osID, osVer, arch string) *ProfileConfig {
-	profileDir := filepath.Join(cfg.Paths.RepoDir, name)
+// ExpandAllRepos expands either cfg.Repos (if configured) or cfg.Make into
+// concrete per-architecture ProfileConfig targets.
+func ExpandAllRepos(cfg *Config, sys detect.System) ([]*ProfileConfig, error) {
+	specs := cfg.Repos
+	if len(specs) == 0 {
+		specs = []RepoSpec{cfg.Make}
+	}
+	var all []*ProfileConfig
+	for _, spec := range specs {
+		expanded, err := ExpandSpec(cfg, spec, sys)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, expanded...)
+	}
+	return all, nil
+}
+
+// ExpandSpec expands one RepoSpec (which may have multiple architectures) into
+// concrete ProfileConfig instances, each with its own repos/<name>/<arch> directory.
+func ExpandSpec(cfg *Config, spec RepoSpec, sys detect.System) ([]*ProfileConfig, error) {
+	backend := strings.ToLower(strings.TrimSpace(spec.Backend))
+	if backend == "" && spec.Target != "" {
+		backend = InferBackendFromImage(spec.Target)
+	}
+	if backend == "" {
+		backend = sys.Backend
+	}
+	if backend != "rpm" && backend != "deb" {
+		return nil, fmt.Errorf("未识别到支持的包管理器（请在 config.yaml 中指定 backend: rpm/deb，或指定 target 容器镜像）")
+	}
+
+	syncMode, err := NormalizeSyncMode(spec.Sync, spec.Upgrade)
+	if err != nil {
+		return nil, err
+	}
+
+	arches := []string(spec.Arch)
+	if len(arches) == 0 {
+		hostArch := archForBackend(sys, backend)
+		if hostArch != "" {
+			arches = []string{hostArch}
+		} else {
+			arches = []string{""}
+		}
+	}
+
+	baseName := strings.TrimSpace(spec.Name)
+	if baseName == "" {
+		if spec.Target != "" {
+			baseName = SanitizeName(strings.ReplaceAll(strings.ReplaceAll(spec.Target, "/", "-"), ":", "-"))
+		} else {
+			baseName = DefaultRepoBaseName(sys)
+		}
+	}
+
+	// Merge global defaults with per-spec overrides.
+	includeWeak := cfg.Defaults.IncludeWeakDeps
+	if spec.IncludeWeakDeps != nil {
+		includeWeak = *spec.IncludeWeakDeps
+	}
+	keepOld := cfg.Defaults.KeepOld
+	if spec.KeepOld != nil {
+		keepOld = *spec.KeepOld
+	}
+	recursive := cfg.Defaults.Recursive
+	if spec.Recursive != nil {
+		recursive = *spec.Recursive
+	}
+	noGPGCheck := cfg.Defaults.NoGPGCheck
+	if spec.NoGPGCheck != nil {
+		noGPGCheck = *spec.NoGPGCheck
+	}
+	parallel := spec.ParallelDownloads
+	if parallel <= 0 {
+		parallel = cfg.Defaults.ParallelDownloads
+	}
+	if parallel <= 0 {
+		parallel = 10
+	}
+	excludes := append([]string{}, cfg.Defaults.Exclude...)
+	excludes = append(excludes, spec.Exclude...)
+
+	// Merge legacy package_dirs into unified packages slice.
+	mergedPkgs := make([]string, 0, len(spec.Packages)+len(spec.PackageDirs))
+	mergedPkgs = append(mergedPkgs, spec.Packages...)
+	mergedPkgs = append(mergedPkgs, spec.PackageDirs...)
+
+	var out []*ProfileConfig
+	for _, rawArch := range arches {
+		arch := NormalizeArchForBackend(rawArch, backend)
+		profileID := baseName
+		if arch != "" && !strings.Contains(baseName, "/") {
+			profileID = baseName + "/" + arch
+		}
+		p := BuildProfileForBackend(cfg, profileID, backend, sys.ID, sys.VersionID, arch)
+		p.Target.ContainerImage = strings.TrimSpace(spec.Target)
+		p.Sync = syncMode
+		p.Packages = append([]string{}, mergedPkgs...)
+		p.Input.Recursive = recursive
+		p.Online.Releasever = strings.TrimSpace(spec.Releasever)
+		p.Online.IncludeWeakDeps = includeWeak
+		p.Online.IncludeRecommends = includeWeak
+		p.Online.KeepOld = keepOld
+		p.Online.FullUpgrade = spec.FullUpgrade
+		p.Online.NoGPGCheck = noGPGCheck
+		p.Online.ParallelDownloads = parallel
+		p.Online.Exclude = append([]string{}, excludes...)
+		p.Online.EnableRepos = append([]string{}, spec.EnableRepos...)
+		p.Online.DisableRepos = append([]string{}, spec.DisableRepos...)
+		if len(spec.UpstreamRepos) > 0 {
+			expanded := make([]string, 0, len(spec.UpstreamRepos))
+			for _, u := range spec.UpstreamRepos {
+				expanded = append(expanded, ExpandRepoURL(strings.TrimSpace(u), arch, p.Online.Releasever))
+			}
+			p.Online.UpstreamRepos = expanded
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// BuildProfileForBackend constructs a ProfileConfig for a known repository
+// identifier (either "<repo>/<arch>" or legacy "<repo>") and backend.
+func BuildProfileForBackend(cfg *Config, profileID, backend, osID, osVer, arch string) *ProfileConfig {
+	profileID = strings.Trim(filepath.ToSlash(profileID), "/")
+	repoName := profileID
+	if parts := strings.SplitN(profileID, "/", 2); len(parts) == 2 {
+		repoName = parts[0]
+		if arch == "" {
+			arch = parts[1]
+		}
+	}
+
+	profileDir := filepath.Join(cfg.Paths.RepoDir, filepath.FromSlash(profileID))
+	cacheKey := SanitizeName(strings.ReplaceAll(profileID, "/", "-"))
+	clientFileBase := "repoforge-" + cacheKey
+
 	p := &ProfileConfig{
-		Profile: name,
-		Backend: backend,
+		Profile:  profileID,
+		RepoName: repoName,
+		Backend:  backend,
 		Target: TargetConfig{
 			OS:      osID,
 			Version: osVer,
@@ -199,42 +425,45 @@ func BuildProfileForBackend(cfg *Config, name, backend, osID, osVer, arch string
 			ProfileDir:       profileDir,
 			PackageDir:       profileDir,
 			CreaterepoUpdate: true,
+			CreaterepoCache:  filepath.Join(cfg.Paths.CacheDir, "createrepo", cacheKey),
 		},
 		Input: InputConfig{
-			PackageDirs: append([]string{}, cfg.Make.PackageDirs...),
-			Recursive:   cfg.Make.Recursive,
+			Recursive: cfg.Defaults.Recursive,
 		},
+		Sync: SyncNone,
 	}
 
 	if backend == "rpm" {
 		p.Repository.MetadataTool = "createrepo_c"
 		p.Online = OnlineConfig{
-			Releasever:                 cfg.Make.Releasever,
-			EnableRepos:                append([]string{}, cfg.Make.EnableRepos...),
-			DisableRepos:               append([]string{}, cfg.Make.DisableRepos...),
-			IncludeWeakDeps:            cfg.Make.IncludeWeakDeps,
-			Installroot:                filepath.Join(cfg.Paths.CacheDir, "installroot", name),
-			CleanInstallrootBeforeMake: true,
+			IncludeWeakDeps:            cfg.Defaults.IncludeWeakDeps,
+			KeepOld:                    cfg.Defaults.KeepOld,
+			ParallelDownloads:          cfg.Defaults.ParallelDownloads,
+			Installroot:                filepath.Join(cfg.Paths.CacheDir, "installroot", cacheKey),
+			CleanInstallrootBeforeMake: false, // reuse dnf metadata cache; only rpmdb is reset
 		}
 		p.LocalRepo = LocalRepoConfig{
 			RepoID:               "repoforge-local",
-			RepoName:             "RepoForge Local (" + name + ")",
+			RepoName:             "RepoForge Local (" + profileID + ")",
 			RepoFile:             "/etc/yum.repos.d/repoforge-local.repo",
 			BaseURL:              "file://" + profileDir,
 			MakecacheAfterEnable: true,
 		}
 		p.ClientRepo = ClientRepoConfig{
-			RepoID:   "repoforge-lan",
-			RepoName: "RepoForge LAN (" + name + ")",
-			Output:   filepath.Join(cfg.Paths.ClientDir, "repoforge-"+name+".repo"),
-			BaseURL:  "${server.public_url}/" + name,
+			RepoID:   "repoforge-" + cacheKey,
+			RepoName: "RepoForge LAN (" + profileID + ")",
+			Output:   filepath.Join(cfg.Paths.ClientDir, clientFileBase+".repo"),
+			BaseURL:  "${server.public_url}/" + profileID,
 		}
 	} else {
-		aptBase := filepath.Join(cfg.Paths.CacheDir, "apt", name)
-		p.Repository.MetadataTool = "dpkg-scanpackages"
+		aptBase := filepath.Join(cfg.Paths.CacheDir, "apt", cacheKey)
+		p.Repository.MetadataTool = "builtin"
 		p.Online = OnlineConfig{
-			IncludeRecommends:      cfg.Make.IncludeWeakDeps,
+			IncludeWeakDeps:        cfg.Defaults.IncludeWeakDeps,
+			IncludeRecommends:      cfg.Defaults.IncludeWeakDeps,
 			IncludeSuggests:        false,
+			KeepOld:                cfg.Defaults.KeepOld,
+			ParallelDownloads:      cfg.Defaults.ParallelDownloads,
 			APTRoot:                filepath.Join(aptBase, "root"),
 			APTCache:               filepath.Join(aptBase, "cache"),
 			APTState:               filepath.Join(aptBase, "state"),
@@ -242,17 +471,17 @@ func BuildProfileForBackend(cfg *Config, name, backend, osID, osVer, arch string
 		}
 		p.LocalRepo = LocalRepoConfig{
 			RepoID:            "repoforge-local",
-			RepoName:          "RepoForge Local (" + name + ")",
+			RepoName:          "RepoForge Local (" + profileID + ")",
 			RepoFile:          "/etc/apt/sources.list.d/repoforge-local.list",
 			BaseURL:           "file:" + profileDir,
 			Suite:             "./",
 			UpdateAfterEnable: true,
 		}
 		p.ClientRepo = ClientRepoConfig{
-			RepoID:   "repoforge-lan",
-			RepoName: "RepoForge LAN (" + name + ")",
-			Output:   filepath.Join(cfg.Paths.ClientDir, "repoforge-"+name+".list"),
-			BaseURL:  "${server.public_url}/" + name,
+			RepoID:   "repoforge-" + cacheKey,
+			RepoName: "RepoForge LAN (" + profileID + ")",
+			Output:   filepath.Join(cfg.Paths.ClientDir, clientFileBase+".list"),
+			BaseURL:  "${server.public_url}/" + profileID,
 			Suite:    "./",
 		}
 	}
@@ -268,30 +497,77 @@ func archForBackend(sys detect.System, backend string) string {
 }
 
 // DiscoverRepos scans cfg.Paths.RepoDir for already-built RPM/DEB repositories.
+// Supports both the 2-level multi-arch layout (repos/<repo>/<arch>) and the
+// legacy 1-level layout (repos/<name>).
 func DiscoverRepos(cfg *Config) ([]DiscoveredRepo, error) {
-	entries, err := os.ReadDir(cfg.Paths.RepoDir)
+	return DiscoverReposInDir(cfg.Paths.RepoDir)
+}
+
+// DiscoverReposInDir scans rootDir for built RPM/DEB repositories.
+func DiscoverReposInDir(rootDir string) ([]DiscoveredRepo, error) {
+	entries, err := os.ReadDir(rootDir)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("扫描离线源目录 %s 失败: %w", cfg.Paths.RepoDir, err)
+		return nil, fmt.Errorf("扫描离线源目录 %s 失败: %w", rootDir, err)
 	}
 	var repos []DiscoveredRepo
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		dir := filepath.Join(cfg.Paths.RepoDir, entry.Name())
+		dir := filepath.Join(rootDir, entry.Name())
+		// First check 2-level layout: repos/<name>/<arch>/
+		subEntries, subErr := os.ReadDir(dir)
+		foundSub := false
+		if subErr == nil {
+			for _, sub := range subEntries {
+				if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") || sub.Name() == "repodata" || sub.Name() == "partial" {
+					continue
+				}
+				subDir := filepath.Join(dir, sub.Name())
+				if backend := detectRepoBackend(subDir); backend != "" {
+					rel := entry.Name() + "/" + sub.Name()
+					repos = append(repos, DiscoveredRepo{
+						Name:       rel,
+						RepoName:   entry.Name(),
+						Arch:       sub.Name(),
+						Backend:    backend,
+						PackageDir: subDir,
+						URLPath:    rel,
+					})
+					foundSub = true
+				}
+			}
+		}
+		if foundSub {
+			continue
+		}
+		// Fallback to legacy 1-level layout: repos/<name>/
 		if backend := detectRepoBackend(dir); backend != "" {
 			repos = append(repos, DiscoveredRepo{
 				Name:       entry.Name(),
+				RepoName:   entry.Name(),
+				Arch:       inferArchFromName(entry.Name(), backend),
 				Backend:    backend,
 				PackageDir: dir,
+				URLPath:    entry.Name(),
 			})
 		}
 	}
 	sort.Slice(repos, func(i, j int) bool { return repos[i].Name < repos[j].Name })
 	return repos, nil
+}
+
+func inferArchFromName(name, backend string) string {
+	lower := strings.ToLower(name)
+	for _, a := range []string{"x86_64", "aarch64", "amd64", "arm64"} {
+		if strings.HasSuffix(lower, "-"+a) || strings.HasSuffix(lower, "_"+a) {
+			return NormalizeArchForBackend(a, backend)
+		}
+	}
+	return ""
 }
 
 func detectRepoBackend(dir string) string {
@@ -304,7 +580,6 @@ func detectRepoBackend(dir string) string {
 	if _, err := os.Stat(filepath.Join(dir, "Packages")); err == nil {
 		return "deb"
 	}
-	// Also check if directory already contains .rpm or .deb files (partially built).
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return ""

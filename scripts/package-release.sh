@@ -77,6 +77,11 @@ main() {
     -ldflags "-s -w -X github.com/fanhuadesenlinnn/RepoForge/internal/version.Version=$version -X github.com/fanhuadesenlinnn/RepoForge/internal/version.Commit=$commit -X github.com/fanhuadesenlinnn/RepoForge/internal/version.Date=$build_date" \
     -o "$TEMP_DIR/repoforge/bin/$binary" .
 
+  if [[ "${UPX:-0}" == "1" ]] && command -v upx >/dev/null 2>&1; then
+    log_info "Compressing binary with UPX"
+    upx --best --lzma "$TEMP_DIR/repoforge/bin/$binary" >/dev/null
+  fi
+
   cp README.md CHANGELOG.md "$TEMP_DIR/repoforge/"
   archive="$(cd "$output_dir" && pwd)/repoforge_${version}_${goos}_${arch}.${ext}"
   if [[ "$goos" == "windows" ]]; then
